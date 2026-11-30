@@ -1,18 +1,11 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { events } from '../lib/sse.mjs';
-import { VoiceHealth } from '../lib/voice-health.mjs';
+import { createApi, createChat, createVoice, tokenCache, type ChatController, type ChatState, type VoiceController, type VoiceState, type UserToken } from '@aihakkalab/agent-client';
 import { playCallCue } from '../lib/call-cues.mjs';
-import { openPlatformConversation, platformMessageText, platformUserText, waitForPlatformRequest } from '../lib/platform-conversation.mjs';
-
-type Message = { id: string; role: 'user' | 'assistant'; text: string; partial?: boolean };
-type RoomType = import('livekit-client').Room;
-type Mode = 'idle' | 'connecting' | 'listening' | 'reconnecting';
-type HistoryItem = { id: string; role: string; content: { type: string; text?: string }[] };
-type ApiData = { error?: string; session_id: string; items?: HistoryItem[]; url: string; token: string };
+import { captionMessages, problemText } from '../lib/hakka-view';
+type PageToken = UserToken & {user_id:string;access:string;message?:string};
 const prompts = ['陪我用客語聊聊', '教我一句生活客語', '介紹客家美食'];
-const notices: Record<string, string> = { translation_unavailable: '客語翻譯暫時無法使用，請稍候再試。', tts_hakka_unavailable: '客語語音暫時無法使用，請先看字幕。', stt_unavailable: '語音辨識暫時無法使用，請再說一次。', stt_warming: '語音辨識服務啟動中，請稍候再說。' };
 function Icon({ name, ...props }: { name: string; className?: string }) {
   const paths: Record<string, React.ReactNode> = {
     mic: <><rect x="8" y="2" width="8" height="13" rx="4"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3m-4 0h8"/></>,
@@ -29,320 +22,127 @@ function Icon({ name, ...props }: { name: string; className?: string }) {
   };
   return <svg {...props} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{paths[name] ?? paths.chat}</svg>;
 }
-async function api<T = ApiData>(path: string, body?: unknown): Promise<T> {
-  const r = await fetch(`/api/morari/${path}`, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
-  const d = await r.json() as T & { error?: string }; if (!r.ok) throw new Error(d.error || '無法連線至助理。'); return d;
-}
 export default function VoiceRoom() {
-  const [mode, setMode] = useState<Mode>('idle');
-  const [messages, setMessages] = useState<Message[]>([]);
-  const [text, setText] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [sending, setSending] = useState(false);
-  const [error, setError] = useState('');
-  const [speaking, setSpeaking] = useState(false);
-  const [muted, setMuted] = useState(false);
-  const [audioBlocked, setAudioBlocked] = useState(false);
-  const [micActive, setMicActive] = useState(false);
-  const [voiceNotice, setVoiceNotice] = useState('');
-  const [canRepair, setCanRepair] = useState(false);
-  const [showSubtitles, setShowSubtitles] = useState(false);
-  const [callActive, setCallActive] = useState(false);
-  const [callStartedAt, setCallStartedAt] = useState<number | null>(null);
-  const [elapsed, setElapsed] = useState(0);
-  const [cueSpeaking, setCueSpeaking] = useState(false);
-  const [farewell, setFarewell] = useState(false);
-  const [sessionLoading, setSessionLoading] = useState(true);
-  const cueAudio = useRef<HTMLAudioElement>(null);
-  const cueStop = useRef<() => void>(() => {});
-  const helloPlayed = useRef(false);
-  const room = useRef<RoomType | null>(null);
-  const session = useRef<string | null>(null);
-  const creating = useRef<Promise<string> | null>(null);
-  const generation = useRef(0);
-  const changing = useRef(false);
-  const scroll = useRef<HTMLDivElement>(null);
-  const orb = useRef<HTMLDivElement>(null);
-  const bars = useRef<HTMLDivElement>(null);
-  const audio = useRef<HTMLDivElement>(null);
-  const mutedRef = useRef(false);
-  const blockedRef = useRef(false);
-  const voiceWanted = useRef(false);
-  const health = useRef(new VoiceHealth());
-  const restoreVoice = useRef<() => void>(() => {});
-  const modeRef = useRef<Mode>('idle');
-  modeRef.current = mode;
-  const remoteTracks = useRef(new Set<string>());
-  const remoteEnergy = useRef(new Map<string, number>());
-  const healthBusy = useRef(false);
-  const meterCleanup = useRef<() => void>(() => {});
-  const context = useRef<AudioContext | null>(null);
-  const analysers = useRef<Map<string, AnalyserNode>>(new Map());
-  const sources = useRef<Map<string, MediaStreamAudioSourceNode>>(new Map());
-  const controllers = useRef(new Set<AbortController>());
-  const following = useRef(new Set<string>());
-  const activeTurns = useRef(new Set<string>());
-  const voiceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const mounted = useRef(true);
+  const [chatView,setChatView]=useState<ChatState|null>(null);
+  const [voiceView,setVoiceView]=useState<VoiceState|null>(null);
+  const [text,setText]=useState('');
+  const [error,setError]=useState('');
+  const [sessionLoading,setSessionLoading]=useState(true);
+  const [starting,setStarting]=useState(false);
+  const [showSubtitles,setShowSubtitles]=useState(false);
+  const [muted,setMuted]=useState(false);
+  const [cueSpeaking,setCueSpeaking]=useState(false);
+  const [farewell,setFarewell]=useState(false);
+  const [callStartedAt,setCallStartedAt]=useState<number|null>(null);
+  const [elapsed,setElapsed]=useState(0);
+  const chat=useRef<ChatController|null>(null);
+  const voice=useRef<VoiceController|null>(null);
+  const cueAudio=useRef<HTMLAudioElement>(null);
+  const cueStop=useRef<()=>void>(()=>{});
+  const helloPlayed=useRef(false);
+  const mounted=useRef(false);
+  const changing=useRef(false);
+  const mutedRef=useRef(false);
+  const orb=useRef<HTMLDivElement>(null);
+  const bars=useRef<HTMLDivElement>(null);
+  const audio=useRef<HTMLDivElement>(null);
+  const scroll=useRef<HTMLDivElement>(null);
+  const context=useRef<AudioContext|null>(null);
+  const analysers=useRef(new Map<string,{analyser:AnalyserNode;source:MediaStreamAudioSourceNode}>());
+  const phase=voiceView?.phase??'off';
+  const mode=phase==='muted'?'idle':phase==='reconnecting'?'reconnecting':phase==='connecting'||phase==='waiting'||starting?'connecting':'listening';
+  const connecting=mode==='connecting'||mode==='reconnecting';
+  const callActive=phase!=='off'&&phase!=='ended';
+  const micActive=phase==='hearing';
+  const speaking=phase==='speaking';
+  const canRepair=phase==='ended'&&voiceView?.ended!=='user';
+  const audioBlocked=voiceView?.audioBlocked??false;
+  const busy=!!chatView?.turns.some(t=>!['completed','cancelled','failed','interrupted','unresolved'].includes(t.status))||phase==='thinking';
+  const sending=starting;
+  const messages=captionMessages(chatView);
+  const voiceNotice=voiceView?.speakingUnit?.label??'';
+  const shownError=error||(voiceView?.error?problemText(voiceView.error.kind):chatView?.error?problemText(chatView.error.code):'');
+
+  function attachMeter(track:MediaStreamTrack) {
+    if(!context.current||analysers.current.has(track.id))return;
+    const source=context.current.createMediaStreamSource(new MediaStream([track]));
+    const analyser=context.current.createAnalyser();analyser.fftSize=256;source.connect(analyser);
+    analysers.current.set(track.id,{source,analyser});
+    track.addEventListener('ended',()=>{source.disconnect();analysers.current.delete(track.id);},{once:true});
+  }
   useEffect(()=>{
-    if(!callActive || callStartedAt===null)return;
-    const update=()=>setElapsed(Math.floor((Date.now()-callStartedAt)/1000));update();
-    const timer=setInterval(update,1000);return ()=>clearInterval(timer);
-  },[callActive,callStartedAt]);
-  useEffect(() => {
-    mounted.current = true;
-    const url=new URL(location.href);url.searchParams.delete('session');history.replaceState(null,'',url);
-    void playCue('hello');
-    void ensureSession().catch(e=>{if(mounted.current)setError(e instanceof Error?e.message:'無法載入平台對話。');});
-    return () => { mounted.current = false; cueStop.current();voiceWanted.current=false; generation.current++; if(voiceTimer.current) clearTimeout(voiceTimer.current); controllers.current.forEach(c => c.abort()); room.current?.disconnect(); meterCleanup.current(); context.current?.close(); };
-  }, []);
-  useEffect(() => {
-    const timer=setInterval(async()=>{
-      if(healthBusy.current || !room.current || !voiceWanted.current || changing.current || document.visibilityState!=='visible')return;
-      healthBusy.current=true;
-      const currentRoom=room.current;
-      try {
-        // RTP energy still works when requestAnimationFrame is throttled.
-        for(const participant of currentRoom.remoteParticipants.values()) for(const publication of participant.audioTrackPublications.values()) {
-          const track=publication.track;
-          if(!track)continue;
-          const stats=await (track as import('livekit-client').RemoteAudioTrack).getReceiverStats();
-          if(room.current!==currentRoom)return;
-          const energy=stats?.totalAudioEnergy;
-          if(typeof energy==='number') {
-            const before=remoteEnergy.current.get(track.mediaStreamTrack.id);
-            if(before!==undefined && energy-before>0.00001)health.current.heard(Date.now());
-            remoteEnergy.current.set(track.mediaStreamTrack.id,energy);
-          }
-        }
-        if(health.current.shouldRecover(Date.now(),{listening:modeRef.current==='listening',muted:mutedRef.current,blocked:blockedRef.current,visible:true}))restoreVoice.current();
-      } catch { /* A receiver can disappear while a track is being replaced. */ }
-      finally {healthBusy.current=false;}
-    },2000);
-    return ()=>clearInterval(timer);
-  },[]);
-  useEffect(() => { if (scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight; }, [messages, busy, showSubtitles]);
-  function upsert(message: Message) {
-    setMessages(old => { const i = old.findIndex(m => m.id === message.id); return i < 0 ? [...old, message] : old.map((m, j) => j === i ? message : m); });
-  }
-  async function ensureSession(forceNew = false) {
-    if (session.current && !forceNew) return session.current;
-    if (creating.current) return creating.current;
-    const epoch=generation.current;setSessionLoading(true);
-    creating.current=(async()=>{
-      const opened=await openPlatformConversation(api);
-      if(epoch!==generation.current||!mounted.current)throw new Error('對話已切換。');
-      session.current=opened.sessionId;
-      return opened.sessionId;
-    })();
-    try { return await creating.current; } finally { creating.current = null;if(mounted.current&&epoch===generation.current)setSessionLoading(false); }
-  }
-  async function syncHistory(sid: string, epoch: number) {
-    const d = await api(`history?session_id=${encodeURIComponent(sid)}`);
-    if (epoch !== generation.current || !mounted.current) return;
-    const history: Message[] = (d.items ?? []).flatMap((m: { id: string; role: string; content: { type: string; text?: string }[] }) => {
-      const value = platformMessageText(m.content);
-      return value ? [{ id: m.id, role: m.role === 'user' ? 'user' as const : 'assistant' as const, text: value }] : [];
-    });
-    // Replace optimistic turns only after every active stream has settled.
-    if (activeTurns.current.size === 0) setMessages(history);
-  }
-  async function consume(response: Response, requestId: string, sid: string, epoch: number) {
-    let value = ''; let settled = false; const seen = new Set<string>();
-    for await (const frame of events(response)) {
-      if (epoch !== generation.current || !mounted.current) return true;
-      const d = frame.data;
-      if (frame.name === 'event') {
-        const e = d.event ?? {};
-        if (e.id && seen.has(e.id)) continue;
-        if (e.id) seen.add(e.id);
-        if (e.type === 'TEXT_BLOCK_DELTA') {
-          health.current.text(requestId,Date.now());
-          value += e.delta ?? e.text ?? '';
-          upsert({ id: `reply-${requestId}`, role: 'assistant', text: value, partial: true });
-        } else if (e.type === 'REPLY_NOTICE') setError(notices[e.kind] || '助理服務暫時無法使用。');
-      }
-      if (frame.name === 'final' || frame.name === 'accepted') {
-        if (['completed', 'cancelled', 'interrupted', 'failed'].includes(d.status)) {
-          if(typeof d.reply==='string'&&d.reply.trim())health.current.text(requestId,Date.now());
-          health.current.finish(requestId,d.status,Date.now());
-          settled = true;
-          if (d.status === 'failed') setError('助理這次未能完成回覆，請再試一次。');
-        }
-      }
-    }
-    if (epoch === generation.current && value) upsert({ id: `reply-${requestId}`, role: 'assistant', text: value });
-    return settled;
-  }
-  async function runTurn(requestId: string, sid: string, initial?: string) {
-    if (following.current.has(requestId)) return;
-    following.current.add(requestId); activeTurns.current.add(requestId); setBusy(true);
-    const epoch = generation.current; const controller = new AbortController(); controllers.current.add(controller);
-    try {
-      const response = await fetch(initial === undefined ? `/api/morari/follow?session_id=${encodeURIComponent(sid)}&request_id=${encodeURIComponent(requestId)}` : '/api/morari/stream', {
-        ...(initial !== undefined ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ session_id: sid, request_id: requestId, text: initial }) } : {}), signal: controller.signal,
-      });
-      let done=false;
-      try {done=await consume(response,requestId,sid,epoch);} catch(e) {if(!response.ok)throw e;}
-      if (!done && epoch === generation.current && !controller.signal.aborted) {
-        const result=await waitForPlatformRequest(()=>api<{status:string}>(`request?session_id=${encodeURIComponent(sid)}&request_id=${encodeURIComponent(requestId)}`),{signal:controller.signal});
-        if(!result)throw new Error('助理仍在處理，請稍後再查看。');
-        health.current.finish(requestId,result.status,Date.now());
-        if(result.status==='failed')setError('助理這次未能完成回覆，請再試一次。');
-      }
-    } catch(e) { if (!controller.signal.aborted && epoch === generation.current) setError(e instanceof Error ? e.message : '回覆連線中斷，請再試一次。'); }
-    finally {
-      controllers.current.delete(controller); following.current.delete(requestId); activeTurns.current.delete(requestId);
-      if (epoch === generation.current && mounted.current) { setBusy(activeTurns.current.size > 0); syncHistory(sid, epoch).catch(() => setError('字幕同步暫時中斷，已接收的字幕仍會保留。')); }
-    }
-  }
-  async function send(value: string) {
-    if (!value.trim() || sending || changing.current || sessionLoading) return;
-    setSending(true); setError('');
-    try { const sid = await ensureSession(); const id = crypto.randomUUID(); const originalText=platformUserText(value);upsert({ id: `user-${id}`, role: 'user', text: originalText }); setText(''); await runTurn(id, sid, originalText); }
-    catch(e) { setError(e instanceof Error ? e.message : '傳送失敗，請再試一次。'); }
-    finally { if(mounted.current) setSending(false); }
-  }
-  function attachMeter(track: MediaStreamTrack) {
-    if (!context.current || analysers.current.has(track.id)) return;
-    const source = context.current.createMediaStreamSource(new MediaStream([track]));
-    const analyser = context.current.createAnalyser(); analyser.fftSize = 256;
-    source.connect(analyser); analysers.current.set(track.id, analyser); sources.current.set(track.id,source);
-    track.addEventListener('ended', () => { source.disconnect(); analysers.current.delete(track.id); sources.current.delete(track.id); }, { once: true });
-  }
-  function startMeter() {
-    meterCleanup.current(); let frame = 0; let last = 0; let smooth = 0;
-    const sample = new Uint8Array(256);
-    const tick = (time: number) => {
-      let level = 0;
-      for(const [id,analyser] of analysers.current) { analyser.getByteTimeDomainData(sample); let sum = 0; for(const v of sample) sum += ((v-128)/128)**2; const rms=Math.sqrt(sum/sample.length); level = Math.max(level, Math.min(1, rms*6)); if(remoteTracks.current.has(id)&&rms>.003)health.current.heard(Date.now()); }
-      smooth = smooth*.65 + level*.35;
-      orb.current?.style.setProperty('--level', String(smooth));
-      if (bars.current) Array.from(bars.current.children).forEach((bar,i) => (bar as HTMLElement).style.height = `${4 + smooth * (10+18*Math.abs(Math.sin(i*.9+time/260)))}px`);
-      if (time-last>150) { setMicActive(smooth>.08); last=time; }
+    mounted.current=true;let cancelled=false;let frame=0;let unsubscribeChat=()=>{};let unsubscribeVoice=()=>{};
+    const url=new URL(location.href);url.searchParams.delete('session');url.searchParams.delete('user');history.replaceState(null,'',url);
+    const offline=()=>chat.current?.dropConnections();addEventListener('offline',offline);
+    const muteNewAudio=()=>audio.current?.querySelectorAll('audio').forEach(el=>{el.muted=mutedRef.current;});
+    const observer=new MutationObserver(muteNewAudio);if(audio.current)observer.observe(audio.current,{childList:true});
+    const sample=new Uint8Array(256);let smooth=0;
+    const tick=(time:number)=>{
+      let level=0;for(const {analyser} of analysers.current.values()){analyser.getByteTimeDomainData(sample);let sum=0;for(const v of sample)sum+=((v-128)/128)**2;level=Math.max(level,Math.min(1,Math.sqrt(sum/sample.length)*6));}
+      smooth=smooth*.65+level*.35;orb.current?.style.setProperty('--level',String(smooth));
+      if(bars.current)Array.from(bars.current.children).forEach((bar,i)=>(bar as HTMLElement).style.height=`${4+smooth*(10+18*Math.abs(Math.sin(i*.9+time/260)))}px`);
       frame=requestAnimationFrame(tick);
-    }; frame=requestAnimationFrame(tick);
-    meterCleanup.current=()=>{cancelAnimationFrame(frame);sources.current.forEach(s=>s.disconnect());sources.current.clear();analysers.current.clear();orb.current?.style.setProperty('--level','0');bars.current?.querySelectorAll('i').forEach(b=>b.style.height='4px');};
+    };frame=requestAnimationFrame(tick);
+    void playCue('hello');
+    void (async()=>{
+      try {
+        const bootstrap=await fetch('/api/hakka/token',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+        const issued=await bootstrap.json() as PageToken;if(!bootstrap.ok)throw new Error(issued.message||'無法連線至客語平台。');
+        if(cancelled)return;
+        let first=true;let access=issued.access;
+        const api=createApi({baseUrl:'',getToken:tokenCache(async()=>{
+          if(first){first=false;return issued;}
+          const response=await fetch('/api/hakka/token',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({access})});
+          const body=await response.json() as PageToken;if(!response.ok)throw new Error(body.message||'連線已過期，請重新整理。');access=body.access;return body;
+        })});
+        const sdk=await import('livekit-client');if(cancelled)return;
+        const nextChat=createChat({api,userId:issued.user_id});chat.current=nextChat;
+        unsubscribeChat=nextChat.subscribe(s=>{if(!cancelled)setChatView(s);});
+        const nextVoice=createVoice({api,chat:nextChat,language:'hak',audioContainer:()=>audio.current!,createRoom:()=>{
+          const room=new sdk.Room({adaptiveStream:true,dynacast:true,audioCaptureDefaults:{echoCancellation:true,noiseSuppression:false,autoGainControl:true}});
+          room.on(sdk.RoomEvent.TrackSubscribed,track=>{if(track.kind===sdk.Track.Kind.Audio)attachMeter(track.mediaStreamTrack);});
+          room.on(sdk.RoomEvent.LocalTrackPublished,pub=>{const track=pub.track?.mediaStreamTrack;if(track&&track.kind==='audio')attachMeter(track);});
+          return room;
+        }});voice.current=nextVoice;
+        unsubscribeVoice=nextVoice.subscribe(s=>{if(!cancelled)setVoiceView(s);});
+        const id=await nextChat.createSession();if(!id)throw new Error('無法建立客語對話，請重新整理。');
+      }catch(e){if(!cancelled)setError(e instanceof Error?e.message:'無法連線至客語平台。');}
+      finally {if(!cancelled)setSessionLoading(false);}
+    })();
+    return ()=>{cancelled=true;mounted.current=false;observer.disconnect();removeEventListener('offline',offline);unsubscribeChat();unsubscribeVoice();voice.current?.dispose();chat.current?.dispose();voice.current=null;chat.current=null;cueStop.current();cancelAnimationFrame(frame);analysers.current.forEach(v=>v.source.disconnect());analysers.current.clear();void context.current?.close();context.current=null;};
+  },[]);
+  useEffect(()=>{if(scroll.current)scroll.current.scrollTop=scroll.current.scrollHeight;},[chatView,showSubtitles]);
+  useEffect(()=>{if(!callActive||callStartedAt===null)return;const update=()=>setElapsed(Math.floor((Date.now()-callStartedAt)/1000));update();const timer=setInterval(update,1000);return()=>clearInterval(timer);},[callActive,callStartedAt]);
+  async function playCue(kind:'hello'|'goodbye') {
+    cueStop.current();const element=cueAudio.current;if(!element)return;element.muted=mutedRef.current;
+    const cue=playCallCue(element,`/audio/hani-${kind}.wav`,()=>{if(kind==='hello')helloPlayed.current=true;if(mounted.current)setCueSpeaking(true);});
+    cueStop.current=cue.stop;await cue.done;if(mounted.current)setCueSpeaking(false);
   }
-  function blocked(value: boolean) { blockedRef.current=value;setAudioBlocked(value); }
-  async function resumePlayback() {
-    await context.current?.resume();
-    const r=room.current;
-    if(!r)return;
-    await r.startAudio();
-    const elements=audio.current?.querySelectorAll('audio')??[];
-    await Promise.all(Array.from(elements,el=>{el.muted=mutedRef.current;return el.play();}));
-    blocked(!r.canPlaybackAudio);
-  }
-  async function playCue(kind: 'hello' | 'goodbye') {
-    cueStop.current();
-    const element=cueAudio.current;
-    if(!element)return;
-    element.muted=mutedRef.current;
-    const cue=playCallCue(element,`/audio/hani-${kind}.wav`,()=>{
-      if(kind==='hello')helloPlayed.current=true;
-      if(mounted.current)setCueSpeaking(true);
-    });
-    cueStop.current=cue.stop;
-    await cue.done;
-    if(mounted.current)setCueSpeaking(false);
-  }
-  async function toggleMic(repair = false) {
-    if (changing.current) return;
-    changing.current=true; setError('');
-    const wanted=repair?voiceWanted.current:true;
-    const hello=(!repair&&!room.current&&!helloPlayed.current)?playCue('hello'):Promise.resolve();
-    if(!repair)setFarewell(false);
+  async function toggleMic(repair=false) {
+    if(changing.current||!voice.current||!chat.current?.getState().sessionId)return;
+    if(callActive&&!repair){voice.current.setMicrophone(!voiceView?.micWanted);return;}
+    changing.current=true;setStarting(true);setError('');setFarewell(false);
     try {
-      // Run before waiting for imports/network, while the user gesture is active.
-      context.current ??= new AudioContext(); await context.current.resume();
-      if(repair) {
-        setMode('reconnecting');setVoiceNotice('正在恢復語音，對話字幕會保留…');
-        health.current.attempted(Date.now());
-        if(voiceTimer.current)clearTimeout(voiceTimer.current);
-        const old=room.current;room.current=null;
-        await old?.disconnect();meterCleanup.current();audio.current?.replaceChildren();
-        remoteTracks.current.clear();remoteEnergy.current.clear();setSpeaking(false);
-      }
-      const sdk=await import('livekit-client');
-      if(room.current && room.current.state === sdk.ConnectionState.Connected) {
-        const on=!room.current.localParticipant.isMicrophoneEnabled;
-        await room.current.localParticipant.setMicrophoneEnabled(on); voiceWanted.current=on;setMode(on?'listening':'idle');
-        if(!on)health.current.turn=null;
-        await resumePlayback().catch(()=>blocked(true));
-        if(on) { const track=room.current.localParticipant.getTrackPublication(sdk.Track.Source.Microphone)?.track?.mediaStreamTrack; if(track) attachMeter(track); }
-        return;
-      }
-      if (!navigator.mediaDevices?.getUserMedia) throw new Error('此瀏覽器無法使用麥克風，請使用 HTTPS 或本機 localhost 開啟。');
-      setMode(repair?'reconnecting':'connecting');
-      const sid=await ensureSession();
-      const d=await api('voice',{session_id:sid});
-      const r=new sdk.Room({adaptiveStream:true,dynacast:true,audioCaptureDefaults:{echoCancellation:true,noiseSuppression:false,autoGainControl:true}});
-      room.current=r;
-      const epoch=generation.current;
-      const current=()=>epoch===generation.current && room.current===r && mounted.current;
-      const agentReady=()=>{if(voiceTimer.current)clearTimeout(voiceTimer.current);voiceTimer.current=null;};
-      r.on(sdk.RoomEvent.TrackSubscribed,track=>{if(!current()||track.kind!==sdk.Track.Kind.Audio)return;const element=track.attach();element.autoplay=true;element.muted=mutedRef.current;audio.current?.appendChild(element);element.play().catch(()=>{if(current())blocked(true);});remoteTracks.current.add(track.mediaStreamTrack.id);attachMeter(track.mediaStreamTrack);});
-      r.on(sdk.RoomEvent.TrackUnsubscribed,track=>{track.detach().forEach(el=>el.remove());const id=track.mediaStreamTrack.id;remoteTracks.current.delete(id);remoteEnergy.current.delete(id);analysers.current.delete(id);sources.current.get(id)?.disconnect();sources.current.delete(id);});
-      r.on(sdk.RoomEvent.AudioPlaybackStatusChanged,()=>{if(current())blocked(!r.canPlaybackAudio);});
-      r.on(sdk.RoomEvent.TranscriptionReceived,(segments,participant)=>{if(!current()||!participant?.isLocal)return;for(const segment of segments)if(segment.text)upsert({id:'local-draft',role:'user',text:segment.text,partial:!segment.final});});
-      r.on(sdk.RoomEvent.ActiveSpeakersChanged,participants=>{if(current())setSpeaking(participants.some(p=>!p.isLocal));});
-      r.on(sdk.RoomEvent.ParticipantConnected,p=>{if(p.isAgent)agentReady();});
-      r.on(sdk.RoomEvent.ParticipantDisconnected,p=>{if(!current()||!p.isAgent||!voiceWanted.current)return;setVoiceNotice('助理語音已離線，正在重新連線…');if(voiceTimer.current)clearTimeout(voiceTimer.current);voiceTimer.current=setTimeout(()=>{if(current()&&voiceWanted.current)restoreVoice.current();},1500);});
-      r.on(sdk.RoomEvent.Reconnecting,()=>{if(current())setMode('reconnecting');});
-      r.on(sdk.RoomEvent.Reconnected,()=>{if(current()){setMode(r.localParticipant.isMicrophoneEnabled?'listening':'idle');void resumePlayback().catch(()=>blocked(true));}});
-      r.on(sdk.RoomEvent.Disconnected,()=>{if(!current())return;agentReady();room.current=null;setCallActive(false);setMode('idle');setSpeaking(false);setMicActive(false);meterCleanup.current();audio.current?.replaceChildren();setVoiceNotice('通話連線已結束，可按「恢復語音」重新連線。');});
-      r.registerTextStreamHandler('morari.voice.events',async reader=>{
-        const raw=await reader.readAll();if(!current())return;
-        try {const e=JSON.parse(raw);if(e.session_id!==sid)return;
-          if(e.type==='voice_error'){setError(notices[e.kind]||'這次語音未能辨識，請再說一次。');return;}
-          if(e.type==='final_transcript'&&e.request_id&&e.text){health.current.begin(e.request_id);setMessages(old=>old.filter(m=>m.id!=='local-draft'));upsert({id:`user-${e.request_id}`,role:'user',text:e.text});void resumePlayback().catch(()=>blocked(true));void runTurn(e.request_id,sid);}
-        } catch {setError('無法讀取語音字幕，請再試一次。');}
-      });
-      await r.connect(d.url,d.token);if(!current()){await r.disconnect();return;}
-      await resumePlayback().catch(()=>blocked(true));
-      await hello;
-      if(!current()){await r.disconnect();return;}
-      await r.localParticipant.setMicrophoneEnabled(wanted);
-      voiceWanted.current=wanted;
-      const track=r.localParticipant.getTrackPublication(sdk.Track.Source.Microphone)?.track?.mediaStreamTrack;
-      startMeter();
-      if(track)attachMeter(track);
-      r.remoteParticipants.forEach(p=>p.audioTrackPublications.forEach(pub=>{if(pub.track)attachMeter(pub.track.mediaStreamTrack);}));
-      setMode(wanted?'listening':'idle');setCanRepair(true);setCallActive(true);if(!repair){setCallStartedAt(Date.now());setElapsed(0);}setVoiceNotice(repair?'語音已重新連線，請再說一句話試試。':'');
-      if(![...r.remoteParticipants.values()].some(p=>p.isAgent))voiceTimer.current=setTimeout(()=>{if(current())setError('助理仍在準備中；若持續沒有回應，請暫停後重新開啟麥克風。');},20000);
-    } catch(e) {
-      const r=room.current;room.current=null;await r?.disconnect();meterCleanup.current();audio.current?.replaceChildren();setMode('idle');setCallActive(false);setSpeaking(false);setVoiceNotice('');
-      setError(e instanceof Error && e.name==='NotAllowedError'?'麥克風權限尚未開啟，請在瀏覽器允許麥克風後重試。':e instanceof Error?e.message:'語音連線失敗，請再試一次。');
-    } finally {changing.current=false;}
+      context.current??=new AudioContext();await context.current.resume();
+      if(repair)await voice.current.stop();
+      if(!helloPlayed.current)await playCue('hello');
+      const ok=await voice.current.start();if(ok&&mounted.current){setCallStartedAt(Date.now());setElapsed(0);}
+    }catch{if(mounted.current)setError('無法開啟語音，請檢查麥克風權限後再試。');}
+    finally{changing.current=false;if(mounted.current)setStarting(false);}
   }
-  restoreVoice.current=()=>{if(!changing.current&&health.current.canAttempt(Date.now()))void toggleMic(true);};
   async function endCall() {
-    if(changing.current)return;
-    changing.current=true;voiceWanted.current=false;health.current.reset();
-    if(voiceTimer.current)clearTimeout(voiceTimer.current);
-    const old=room.current;room.current=null;
-    try {await old?.disconnect();} finally {
-      meterCleanup.current();audio.current?.replaceChildren();remoteTracks.current.clear();remoteEnergy.current.clear();
-      setCallActive(false);setCallStartedAt(null);setMode('idle');setSpeaking(false);setMicActive(false);setCanRepair(false);blocked(false);setError('');setVoiceNotice('');setFarewell(true);helloPlayed.current=false;
-      try { await playCue('goodbye'); } finally {changing.current=false;}
-    }
+    if(changing.current)return;changing.current=true;
+    try{await voice.current?.stop();setCallStartedAt(null);setFarewell(true);setError('');helloPlayed.current=false;await playCue('goodbye');}
+    finally{changing.current=false;}
   }
   async function newConversation() {
-    if(changing.current||sending||busy||sessionLoading)return;
-    changing.current=true;generation.current++;if(voiceTimer.current)clearTimeout(voiceTimer.current);
-    controllers.current.forEach(c=>c.abort());activeTurns.current.clear();following.current.clear();
-    const old=room.current;room.current=null;
-    try {
-      await old?.disconnect();meterCleanup.current();audio.current?.replaceChildren();
-      session.current=null;cueStop.current();setFarewell(false);helloPlayed.current=false;voiceWanted.current=false;health.current.reset();remoteTracks.current.clear();remoteEnergy.current.clear();setCallActive(false);setCallStartedAt(null);setElapsed(0);setCanRepair(false);setVoiceNotice('');setMessages([]);setError('');setMode('idle');setBusy(false);setSpeaking(false);setMicActive(false);blocked(false);
-      await ensureSession(true);
-    } catch(e) {if(mounted.current)setError(e instanceof Error?e.message:'無法切換對話。');}
-    finally {changing.current=false;}
+    if(changing.current||busy)return;changing.current=true;setSessionLoading(true);setError('');
+    try{cueStop.current();await voice.current?.stop();const id=await chat.current?.createSession();if(!id)throw new Error('無法建立新對話。');helloPlayed.current=false;setFarewell(false);setCallStartedAt(null);setElapsed(0);}
+    catch(e){setError(e instanceof Error?e.message:'無法建立新對話。');}finally{changing.current=false;setSessionLoading(false);}
   }
+  function send(value:string){if(!value.trim()||sessionLoading)return;setError('');chat.current?.clearError();if(chat.current?.send(value.trim()))setText('');}
   function toggleSound(){const next=!muted;setMuted(next);mutedRef.current=next;if(cueAudio.current)cueAudio.current.muted=next;audio.current?.querySelectorAll('audio').forEach(el=>{el.muted=next;});}
-  async function unlockAudio(){await resumePlayback();}
-  const connecting=mode==='connecting'||mode==='reconnecting';
+  async function unlockAudio(){await voice.current?.resumeAudio();}
   const status=cueSpeaking?(farewell?'承蒙你，正來尞':'你好，食飽吂？'):mode==='connecting'?'正在撥給哈妮…':mode==='reconnecting'?'正在恢復通話…':callActive?'':farewell?'承蒙你，正來尞':'你好，食飽吂？';
   const duration=`${String(Math.floor(elapsed/60)).padStart(2,'0')}:${String(elapsed%60).padStart(2,'0')}`;
   return <div className="app">
@@ -362,7 +162,7 @@ export default function VoiceRoom() {
         {!callActive?<button className="call-button" disabled={connecting||cueSpeaking||sessionLoading} onClick={()=>toggleMic()}><Icon name="phone"/>{sessionLoading?'載入對話…':connecting?'正在連線…':cueSpeaking&&farewell?'道別中…':'開始通話'}</button>:<div className="call-controls"><button className={`control-button ${mode==='idle'?'selected':''}`} onClick={()=>toggleMic()} disabled={connecting} aria-pressed={mode==='idle'} aria-label={mode==='idle'?'開啟麥克風':'暫停麥克風'}><Icon name={mode==='idle'?'mute':'mic'}/><span>{mode==='idle'?'開啟麥克風':'麥克風'}</span></button><button className="hangup-button" onClick={endCall} disabled={connecting} aria-label="結束通話"><Icon name="hangup"/></button><button className={`control-button ${muted?'selected':''}`} onClick={toggleSound} aria-pressed={muted} aria-label={muted?'開啟哈妮的聲音':'靜音哈妮的聲音'}><Icon name={muted?'quiet':'sound'}/><span>{muted?'開啟聲音':'聲音'}</span></button></div>}
         <button className={`subtitle-toggle ${showSubtitles?'enabled':''}`} role="switch" aria-checked={showSubtitles} aria-controls="conversation-subtitles" onClick={()=>setShowSubtitles(v=>!v)}><Icon name="chat"/><span>{showSubtitles?'關閉對話字幕':'開啟對話字幕'}</span><span className="switch-track"><span/></span></button>
         {canRepair&&<button className="repair-voice" disabled={connecting} onClick={()=>toggleMic(true)}>恢復語音</button>}
-        <div className="call-notices">{voiceNotice&&<p className="voice-notice" role="status">{voiceNotice}</p>}{error&&<p className="error" role="alert">{error}</p>}{audioBlocked&&<button className="audio-unlock" onClick={()=>unlockAudio().catch(()=>setError('請檢查瀏覽器的聲音播放權限。'))}>點一下，開啟哈妮的聲音</button>}</div>
+        <div className="call-notices">{voiceNotice&&<p className="voice-notice" role="status">{voiceNotice}</p>}{shownError&&<p className="error" role="alert">{shownError}</p>}{audioBlocked&&<button className="audio-unlock" onClick={()=>unlockAudio().catch(()=>setError('請檢查瀏覽器的聲音播放權限。'))}>點一下，開啟哈妮的聲音</button>}</div>
       </section>
       <section id="conversation-subtitles" className="chat-panel" hidden={!showSubtitles} aria-label="對話字幕">
         <header className="chat-header"><div className="chat-title">對話字幕<span>與哈妮</span></div><div className="chat-tools"><button className="icon-btn" disabled={sending||busy||connecting||sessionLoading} onClick={newConversation} aria-label="開始新對話"><Icon name="plus"/></button><button className="icon-btn" onClick={()=>setShowSubtitles(false)} aria-label="關閉對話字幕"><Icon name="close"/></button></div></header>
@@ -371,6 +171,6 @@ export default function VoiceRoom() {
           {busy&&<div className="thinking" role="status" aria-label="哈妮正在回覆"><i/><i/><i/></div>}
         </div><div className="chat-bottom"><form className="inputbox" onSubmit={e=>{e.preventDefault();void send(text);}}><label htmlFor="message" className="sr-only">輸入文字訊息</label><input id="message" value={text} onChange={e=>setText(e.target.value)} maxLength={7900} placeholder="也可以打字給哈妮…" disabled={sending||sessionLoading}/><button type="submit" aria-label="傳送訊息" disabled={!text.trim()||sending||sessionLoading}><Icon name="send"/></button></form><p className="input-meta">語音與文字，共用同一段對話。</p></div>
       </section>
-    </main><footer className="page-footer"><span>隨時，來講兩句。</span><small>語音及訊息由 Morari 處理 · AI 回覆可能有誤</small></footer><div ref={audio} className="replay-audio"/><audio ref={cueAudio} preload="auto" src="/audio/hani-hello.wav" className="replay-audio"/>
+    </main><footer className="page-footer"><span>隨時，來講兩句。</span><small>語音及訊息由 hakkaGPT V2 處理 · AI 回覆可能有誤</small></footer><div ref={audio} className="replay-audio"/><audio ref={cueAudio} preload="auto" src="/audio/hani-hello.wav" className="replay-audio"/>
   </div>;
 }
