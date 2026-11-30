@@ -7,24 +7,12 @@ function fakePlatform(list) {
   const request=async(path,body)=>{calls.push([path,body]);return path==='sessions'?list:{session_id:body.session_id??'created'};};
   return {request,calls};
 }
-test('reloading an explicit platform conversation retains its ID and never forces a new one',async()=>{
-  const f=fakePlatform([{session_id:'latest',title:'最近'},{session_id:'original',title:'原對話'}]);
-  const result=await openPlatformConversation(f.request,'original');
-  assert.equal(result.sessionId,'original');assert.deepEqual(f.calls[1],['session',{session_id:'original',force_new:false}]);
-});
-test('without URL selection use the first server conversation like the original page',async()=>{
-  const f=fakePlatform([{session_id:'recent',title:'最近'}]);
-  assert.equal((await openPlatformConversation(f.request)).sessionId,'recent');
-  assert.deepEqual(f.calls[1][1],{session_id:'recent',force_new:false});
-});
-test('force_new is used only for the explicit new-conversation action',async()=>{
+test('every opening starts a fresh conversation without reading account history',async()=>{
   const f=fakePlatform([{session_id:'old',title:'舊對話'}]);
-  const result=await openPlatformConversation(f.request,'old',true);
-  assert.equal(result.sessionId,'created');assert.deepEqual(f.calls[1][1],{session_id:null,force_new:true});assert.equal(result.sessions[0].session_id,'created');
+  assert.equal((await openPlatformConversation(f.request)).sessionId,'created');
+  assert.deepEqual(f.calls,[['session',{session_id:null,force_new:true}]]);
 });
-test('an empty account lets the platform open its default conversation without forcing one',async()=>{
-  const f=fakePlatform([]);await openPlatformConversation(f.request);assert.deepEqual(f.calls[1][1],{session_id:null,force_new:false});
-});
+
 test('send the original input and preserve raw platform wording, including errors for comparison',()=>{
   assert.equal(platformUserText(' 你做得教𠊎無？ '),'你做得教𠊎無？');
   assert.equal(platformMessageText([{type:'text',text:'做到，'},{type:'thinking',text:'hidden'},{type:'text',text:'當然做到！'}]),'做到，當然做到！');

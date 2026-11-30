@@ -11,8 +11,6 @@ type RoomType = import('livekit-client').Room;
 type Mode = 'idle' | 'connecting' | 'listening' | 'reconnecting';
 type HistoryItem = { id: string; role: string; content: { type: string; text?: string }[] };
 type ApiData = { error?: string; session_id: string; items?: HistoryItem[]; url: string; token: string };
-type SessionSummary = { session_id: string; title: string };
-type PendingRequest = { request_id: string; text: string; status: string };
 const prompts = ['陪我用客語聊聊', '教我一句生活客語', '介紹客家美食'];
 const notices: Record<string, string> = { translation_unavailable: '客語翻譯暫時無法使用，請稍候再試。', tts_hakka_unavailable: '客語語音暫時無法使用，請先看字幕。', stt_unavailable: '語音辨識暫時無法使用，請再說一次。', stt_warming: '語音辨識服務啟動中，請稍候再說。' };
 function Icon({ name, ...props }: { name: string; className?: string }) {
@@ -54,11 +52,7 @@ export default function VoiceRoom() {
   const [elapsed, setElapsed] = useState(0);
   const [cueSpeaking, setCueSpeaking] = useState(false);
   const [farewell, setFarewell] = useState(false);
-  const [sessions, setSessions] = useState<SessionSummary[]>([]);
-  const [selectedSession, setSelectedSession] = useState('');
   const [sessionLoading, setSessionLoading] = useState(true);
-  const [canResumePlatform, setCanResumePlatform] = useState(false);
-  const [signInPath, setSignInPath] = useState('/signin-with-chatgpt?return_to=%2F');
   const cueAudio = useRef<HTMLAudioElement>(null);
   const cueStop = useRef<() => void>(() => {});
   const helloPlayed = useRef(false);
@@ -97,7 +91,7 @@ export default function VoiceRoom() {
   },[callActive,callStartedAt]);
   useEffect(() => {
     mounted.current = true;
-    setSignInPath('/signin-with-chatgpt?return_to='+encodeURIComponent(location.pathname+location.search));
+    const url=new URL(location.href);url.searchParams.delete('session');history.replaceState(null,'',url);
     void playCue('hello');
     void ensureSession().catch(e=>{if(mounted.current)setError(e instanceof Error?e.message:'無法載入平台對話。');});
     return () => { mounted.current = false; cueStop.current();voiceWanted.current=false; generation.current++; if(voiceTimer.current) clearTimeout(voiceTimer.current); controllers.current.forEach(c => c.abort()); room.current?.disconnect(); meterCleanup.current(); context.current?.close(); };
@@ -131,30 +125,15 @@ export default function VoiceRoom() {
   function upsert(message: Message) {
     setMessages(old => { const i = old.findIndex(m => m.id === message.id); return i < 0 ? [...old, message] : old.map((m, j) => j === i ? message : m); });
   }
-  function rememberSession(id: string) {
-    const url=new URL(location.href);url.searchParams.set('session',id);history.replaceState(null,'',url);setSelectedSession(id);
-  }
-  async function ensureSession(forceNew = false, preferred?: string | null) {
+  async function ensureSession(forceNew = false) {
     if (session.current && !forceNew) return session.current;
     if (creating.current) return creating.current;
     const epoch=generation.current;setSessionLoading(true);
     creating.current=(async()=>{
-      const fromURL=preferred===undefined?new URL(location.href).searchParams.get('session'):preferred;
-      const viewer=await api<{can_resume_platform:boolean}>('viewer');
+      const opened=await openPlatformConversation(api);
       if(epoch!==generation.current||!mounted.current)throw new Error('對話已切換。');
-      setCanResumePlatform(viewer.can_resume_platform);
-      const opened=await openPlatformConversation(api,fromURL,forceNew);
-      if(epoch!==generation.current||!mounted.current)throw new Error('對話已切換。');
-      const sid=opened.sessionId as string;
-      await syncHistory(sid,epoch);
-      const pending=await api<{requests:PendingRequest[]}>(`pending?session_id=${encodeURIComponent(sid)}`);
-      if(epoch!==generation.current||!mounted.current)throw new Error('對話已切換。');
-      session.current=sid;setSessions(opened.sessions);rememberSession(sid);
-      for(const request of pending.requests??[])if(['running','queued'].includes(request.status)){
-        setMessages(old=>old.some(m=>m.role==='user'&&m.text===request.text)?old:[...old,{id:`user-${request.request_id}`,role:'user',text:request.text}]);
-        void runTurn(request.request_id,sid);
-      }
-      return sid;
+      session.current=opened.sessionId;
+      return opened.sessionId;
     })();
     try { return await creating.current; } finally { creating.current = null;if(mounted.current&&epoch===generation.current)setSessionLoading(false); }
   }
@@ -214,7 +193,7 @@ export default function VoiceRoom() {
     } catch(e) { if (!controller.signal.aborted && epoch === generation.current) setError(e instanceof Error ? e.message : '回覆連線中斷，請再試一次。'); }
     finally {
       controllers.current.delete(controller); following.current.delete(requestId); activeTurns.current.delete(requestId);
-      if (epoch === generation.current && mounted.current) { setBusy(activeTurns.current.size > 0); syncHistory(sid, epoch).catch(() => setError('字幕同步暫時中斷，已接收的字幕仍會保留。'));api<SessionSummary[]>('sessions').then(setSessions).catch(()=>{}); }
+      if (epoch === generation.current && mounted.current) { setBusy(activeTurns.current.size > 0); syncHistory(sid, epoch).catch(() => setError('字幕同步暫時中斷，已接收的字幕仍會保留。')); }
     }
   }
   async function send(value: string) {
@@ -349,7 +328,7 @@ export default function VoiceRoom() {
       try { await playCue('goodbye'); } finally {changing.current=false;}
     }
   }
-  async function changeConversation(preferred: string | null) {
+  async function newConversation() {
     if(changing.current||sending||busy||sessionLoading)return;
     changing.current=true;generation.current++;if(voiceTimer.current)clearTimeout(voiceTimer.current);
     controllers.current.forEach(c=>c.abort());activeTurns.current.clear();following.current.clear();
@@ -357,11 +336,10 @@ export default function VoiceRoom() {
     try {
       await old?.disconnect();meterCleanup.current();audio.current?.replaceChildren();
       session.current=null;cueStop.current();setFarewell(false);helloPlayed.current=false;voiceWanted.current=false;health.current.reset();remoteTracks.current.clear();remoteEnergy.current.clear();setCallActive(false);setCallStartedAt(null);setElapsed(0);setCanRepair(false);setVoiceNotice('');setMessages([]);setError('');setMode('idle');setBusy(false);setSpeaking(false);setMicActive(false);blocked(false);
-      await ensureSession(preferred===null,preferred);
+      await ensureSession(true);
     } catch(e) {if(mounted.current)setError(e instanceof Error?e.message:'無法切換對話。');}
     finally {changing.current=false;}
   }
-  async function newConversation(){await changeConversation(null);}
   function toggleSound(){const next=!muted;setMuted(next);mutedRef.current=next;if(cueAudio.current)cueAudio.current.muted=next;audio.current?.querySelectorAll('audio').forEach(el=>{el.muted=next;});}
   async function unlockAudio(){await resumePlayback();}
   const connecting=mode==='connecting'||mode==='reconnecting';
@@ -384,11 +362,10 @@ export default function VoiceRoom() {
         {!callActive?<button className="call-button" disabled={connecting||cueSpeaking||sessionLoading} onClick={()=>toggleMic()}><Icon name="phone"/>{sessionLoading?'載入對話…':connecting?'正在連線…':cueSpeaking&&farewell?'道別中…':'開始通話'}</button>:<div className="call-controls"><button className={`control-button ${mode==='idle'?'selected':''}`} onClick={()=>toggleMic()} disabled={connecting} aria-pressed={mode==='idle'} aria-label={mode==='idle'?'開啟麥克風':'暫停麥克風'}><Icon name={mode==='idle'?'mute':'mic'}/><span>{mode==='idle'?'開啟麥克風':'麥克風'}</span></button><button className="hangup-button" onClick={endCall} disabled={connecting} aria-label="結束通話"><Icon name="hangup"/></button><button className={`control-button ${muted?'selected':''}`} onClick={toggleSound} aria-pressed={muted} aria-label={muted?'開啟哈妮的聲音':'靜音哈妮的聲音'}><Icon name={muted?'quiet':'sound'}/><span>{muted?'開啟聲音':'聲音'}</span></button></div>}
         <button className={`subtitle-toggle ${showSubtitles?'enabled':''}`} role="switch" aria-checked={showSubtitles} aria-controls="conversation-subtitles" onClick={()=>setShowSubtitles(v=>!v)}><Icon name="chat"/><span>{showSubtitles?'關閉對話字幕':'開啟對話字幕'}</span><span className="switch-track"><span/></span></button>
         {canRepair&&<button className="repair-voice" disabled={connecting} onClick={()=>toggleMic(true)}>恢復語音</button>}
-        <div className="call-notices">{voiceNotice&&<p className="voice-notice" role="status">{voiceNotice}</p>}{error&&<p className="error" role="alert">{error}</p>}{!canResumePlatform&&error.includes('登入')&&<a className="audio-unlock history-signin" href={signInPath} target="_top">登入並延續原平台對話</a>}{audioBlocked&&<button className="audio-unlock" onClick={()=>unlockAudio().catch(()=>setError('請檢查瀏覽器的聲音播放權限。'))}>點一下，開啟哈妮的聲音</button>}</div>
+        <div className="call-notices">{voiceNotice&&<p className="voice-notice" role="status">{voiceNotice}</p>}{error&&<p className="error" role="alert">{error}</p>}{audioBlocked&&<button className="audio-unlock" onClick={()=>unlockAudio().catch(()=>setError('請檢查瀏覽器的聲音播放權限。'))}>點一下，開啟哈妮的聲音</button>}</div>
       </section>
       <section id="conversation-subtitles" className="chat-panel" hidden={!showSubtitles} aria-label="對話字幕">
         <header className="chat-header"><div className="chat-title">對話字幕<span>與哈妮</span></div><div className="chat-tools"><button className="icon-btn" disabled={sending||busy||connecting||sessionLoading} onClick={newConversation} aria-label="開始新對話"><Icon name="plus"/></button><button className="icon-btn" onClick={()=>setShowSubtitles(false)} aria-label="關閉對話字幕"><Icon name="close"/></button></div></header>
-        <div className="session-picker"><label htmlFor="conversation-session">延續對話</label><select id="conversation-session" aria-label="選擇平台對話" value={selectedSession} disabled={sessionLoading||sending||busy||connecting} onChange={e=>void changeConversation(e.target.value)}>{!selectedSession&&<option value="">{sessionLoading?'載入中…':'選擇對話'}</option>}{sessions.map(item=><option key={item.session_id} value={item.session_id}>{item.title||'新對話'}</option>)}</select>{!canResumePlatform&&<a className="history-signin" href={signInPath} target="_top">登入延續原平台對話</a>}</div>
         <div className="chat-scroll" ref={scroll} role="log" aria-label="對話紀錄" aria-live={showSubtitles?'polite':'off'} aria-relevant="additions text">
           {messages.length===0?<div className="empty-subtitles"><Icon name="chat"/><h3>你好，食飽吂？</h3><p>開始通話後，字幕會即時顯示在這裡。</p><div className="suggestions">{prompts.map(p=><button key={p} disabled={sending||sessionLoading} onClick={()=>send(p)}>{p}</button>)}</div></div>:messages.map(m=><article key={m.id} className={`message ${m.role} ${m.partial?'partial':''}`}><div className="message-label">{m.role==='user'?'你':'哈妮'}{m.partial&&<span>・{m.role==='user'?'辨識中':'回覆中'}</span>}</div><div className="bubble">{m.text}</div></article>)}
           {busy&&<div className="thinking" role="status" aria-label="哈妮正在回覆"><i/><i/><i/></div>}
