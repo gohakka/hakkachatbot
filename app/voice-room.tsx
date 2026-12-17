@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { createApi, createChat, createVoice, tokenCache, type ChatController, type ChatState, type VoiceController, type VoiceState, type UserToken } from '@aihakkalab/agent-client';
 import { playCallCue } from '../lib/call-cues.mjs';
-import { captionMessages, problemText } from '../lib/hakka-view';
+import { captionMessages, problemText, HAKKA_UNAVAILABLE, isMandarinFallback, suppressReplyAudio } from '../lib/hakka-view';
 type PageToken = UserToken & {user_id:string;access:string;message?:string};
 const prompts = ['陪我用客語聊聊', '教我一句生活客語', '介紹客家美食'];
 function Icon({ name, ...props }: { name: string; className?: string }) {
@@ -43,6 +43,7 @@ export default function VoiceRoom() {
   const mounted=useRef(false);
   const changing=useRef(false);
   const mutedRef=useRef(false);
+  const suppressAudio=useRef(false);
   const orb=useRef<HTMLDivElement>(null);
   const bars=useRef<HTMLDivElement>(null);
   const audio=useRef<HTMLDivElement>(null);
@@ -54,13 +55,13 @@ export default function VoiceRoom() {
   const connecting=mode==='connecting'||mode==='reconnecting';
   const callActive=phase!=='off'&&phase!=='ended';
   const micActive=phase==='hearing';
-  const speaking=phase==='speaking';
+  const speaking=phase==='speaking'&&!isMandarinFallback(voiceView?.speakingUnit);
   const canRepair=phase==='ended'&&voiceView?.ended!=='user';
   const audioBlocked=voiceView?.audioBlocked??false;
   const busy=!!chatView?.turns.some(t=>!['completed','cancelled','failed','interrupted','unresolved'].includes(t.status))||phase==='thinking';
   const sending=starting;
   const messages=captionMessages(chatView);
-  const voiceNotice=voiceView?.speakingUnit?.label??'';
+  const voiceNotice=isMandarinFallback(voiceView?.speakingUnit)?HAKKA_UNAVAILABLE:'';
   const shownError=error||(voiceView?.error?problemText(voiceView.error.kind):chatView?.error?problemText(chatView.error.code):'');
 
   function attachMeter(track:MediaStreamTrack) {
@@ -74,7 +75,7 @@ export default function VoiceRoom() {
     mounted.current=true;let cancelled=false;let frame=0;let unsubscribeChat=()=>{};let unsubscribeVoice=()=>{};
     const url=new URL(location.href);url.searchParams.delete('session');url.searchParams.delete('user');history.replaceState(null,'',url);
     const offline=()=>chat.current?.dropConnections();addEventListener('offline',offline);
-    const muteNewAudio=()=>audio.current?.querySelectorAll('audio').forEach(el=>{el.muted=mutedRef.current;});
+    const muteNewAudio=()=>audio.current?.querySelectorAll('audio').forEach(el=>{el.muted=mutedRef.current||suppressAudio.current;});
     const observer=new MutationObserver(muteNewAudio);if(audio.current)observer.observe(audio.current,{childList:true});
     const sample=new Uint8Array(256);let smooth=0;
     const tick=(time:number)=>{
@@ -104,7 +105,12 @@ export default function VoiceRoom() {
           room.on(sdk.RoomEvent.LocalTrackPublished,pub=>{const track=pub.track?.mediaStreamTrack;if(track&&track.kind==='audio')attachMeter(track);});
           return room;
         }});voice.current=nextVoice;
-        unsubscribeVoice=nextVoice.subscribe(s=>{if(!cancelled)setVoiceView(s);});
+        unsubscribeVoice=nextVoice.subscribe(s=>{
+          if(cancelled)return;
+          suppressAudio.current=suppressReplyAudio(suppressAudio.current,s);
+          muteNewAudio();
+          setVoiceView(s);
+        });
         const id=await nextChat.createSession();if(!id)throw new Error('無法建立客語對話，請重新整理。');
       }catch(e){if(!cancelled)setError(e instanceof Error?e.message:'無法連線至客語平台。');}
       finally {if(!cancelled)setSessionLoading(false);}
@@ -141,7 +147,7 @@ export default function VoiceRoom() {
     catch(e){setError(e instanceof Error?e.message:'無法建立新對話。');}finally{changing.current=false;setSessionLoading(false);}
   }
   function send(value:string){if(!value.trim()||sessionLoading)return;setError('');chat.current?.clearError();if(chat.current?.send(value.trim()))setText('');}
-  function toggleSound(){const next=!muted;setMuted(next);mutedRef.current=next;if(cueAudio.current)cueAudio.current.muted=next;audio.current?.querySelectorAll('audio').forEach(el=>{el.muted=next;});}
+  function toggleSound(){const next=!muted;setMuted(next);mutedRef.current=next;if(cueAudio.current)cueAudio.current.muted=next;audio.current?.querySelectorAll('audio').forEach(el=>{el.muted=next||suppressAudio.current;});}
   async function unlockAudio(){await voice.current?.resumeAudio();}
   const status=cueSpeaking?(farewell?'承蒙你，正來尞':'你好，食飽吂？'):mode==='connecting'?'正在撥給哈妮…':mode==='reconnecting'?'正在恢復通話…':callActive?'':farewell?'承蒙你，正來尞':'你好，食飽吂？';
   const duration=`${String(Math.floor(elapsed/60)).padStart(2,'0')}:${String(elapsed%60).padStart(2,'0')}`;

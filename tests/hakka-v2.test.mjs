@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { hakkaV2 } from '../lib/hakka-v2.ts';
-import { captionMessages } from '../lib/hakka-view.ts';
+import { captionMessages, HAKKA_UNAVAILABLE, suppressReplyAudio } from '../lib/hakka-view.ts';
 const env={HAKKA_API_KEY:'unit-test-only-key'};
 const mint=body=>new Request('https://app.test/api/hakka/token',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
 
@@ -40,9 +40,25 @@ test('upstream credential errors stay private and malformed requests return a co
   assert.equal((await hakkaV2(new Request('https://app.test/api/hakka/token',{method:'POST',body:'{'}),env)).status,400);
 });
 
-test('captions preserve platform wording and Mandarin fallback labels without exposing tool results',()=>{
+test('captions keep Hakka wording but replace failed Mandarin segments with an error',()=>{
   const state={history:[{id:'u',role:'user',content:[{type:'text',text:'你好'}]}],turns:[{requestId:'r',text:'你好',phase:'live',status:'running',blocks:[{kind:'text',text:'做得。'},{kind:'tool',result:'private tool details'},{kind:'text',text:'暫未翻譯',unit:{label:'此段為華語'}}]}]};
-  const messages=captionMessages(state);assert.equal(messages.length,2);assert.equal(messages[1].text,'做得。【此段為華語】暫未翻譯');assert.equal(messages[1].partial,true);
+  const messages=captionMessages(state);assert.equal(messages.length,2);assert.equal(messages[1].text,'做得。\n'+HAKKA_UNAVAILABLE);assert.equal(messages[1].partial,true);
   const stored=captionMessages({history:[{id:'a',role:'assistant',content:[],units:[{text:'客語'},{text:'華語',label:'此段為華語'}]}],turns:[]});
-  assert.equal(stored[0].text,'客語\n【此段為華語】華語');
+  assert.equal(stored[0].text,'客語\n'+HAKKA_UNAVAILABLE);
+});
+
+
+test('Mandarin fallback audio stays suppressed until a confirmed Hakka segment or a new call',()=>{
+  let blocked=suppressReplyAudio(false,{phase:'speaking',speakingUnit:{language:'zh'}});
+  assert.equal(blocked,true);
+  blocked=suppressReplyAudio(blocked,{phase:'thinking',speakingUnit:null});assert.equal(blocked,true);
+  assert.equal(suppressReplyAudio(blocked,{phase:'speaking',speakingUnit:{language:'hak'}}),false);
+  assert.equal(suppressReplyAudio(blocked,{phase:'ended'}),false);
+  assert.equal(suppressReplyAudio(false,{phase:'speaking',speakingUnit:{label:'此段為華語'}}),true);
+});
+
+test('consecutive failed segments produce one error while user input remains unchanged',()=>{
+  const original='【此段為華語】使用者原文';
+  const messages=captionMessages({history:[{id:'u',role:'user',content:original},{id:'a',role:'assistant',content:[],units:[{language:'zh',text:'第一段華語'},{language:'zh',text:'第二段華語'}]}],turns:[]});
+  assert.equal(messages[0].text,original);assert.equal(messages[1].text,HAKKA_UNAVAILABLE);
 });
