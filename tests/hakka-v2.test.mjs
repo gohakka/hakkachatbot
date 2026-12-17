@@ -25,7 +25,7 @@ test('proxy forwards only the user token, streams without buffering, and blocks 
   try{
     const response=await hakkaV2(new Request('https://app.test/api/v2/assistant/text/stream',{method:'POST',headers:{Authorization:'Bearer hkt_user','X-User-ID':'someone-else','Content-Type':'application/json'},body:'{"text":"你好"}'}),env);
     assert.equal(response.status,200);assert.match(await response.text(),/completed/);
-    assert.equal(received.url,'https://hakka-v2-test.ouob.net/api/v2/assistant/text/stream');
+    assert.equal(received.url,'https://hakkagpt.ouob.net/api/v2/assistant/text/stream');
     assert.equal(received.options.headers.get('Authorization'),'Bearer hkt_user');assert.equal(received.options.headers.get('X-User-ID'),null);
     assert.equal(response.headers.get('Cache-Control'),'no-store, no-transform');
     assert.equal((await hakkaV2(new Request('https://app.test/api/v2/admin'),env)).status,404);

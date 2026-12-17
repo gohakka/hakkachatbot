@@ -1,6 +1,6 @@
 // Server-only gateway. Long-lived API credentials never reach the browser.
 type Env = { HAKKA_API_KEY?: string };
-const BASE = 'https://hakka-v2-test.ouob.net';
+const BASE = 'https://hakkagpt.ouob.net';
 const json = (error: string, message: string, status: number) => Response.json({error,message}, {status,headers:{'Cache-Control':'no-store'}});
 const allowed = /^\/api\/v2\/assistant\/(?:sessions(?:\/[a-zA-Z0-9_-]+(?:\/messages|\/pending|\/requests\/[a-zA-Z0-9_-]+(?:\/stream)?)?)?|text\/(?:stream|promote|cancel)|voice\/pass)$/;
 async function signingKey(secret: string) {
